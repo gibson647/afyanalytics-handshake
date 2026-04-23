@@ -2,6 +2,8 @@
 
 Small Go service for completing the Afyanalytics external platform handshake flow.
 
+The service uses SQLite for local storage of handshake sessions and token metadata.
+
 ## Required Environment Variables
 
 - `AFYA_BASE_URL`
@@ -14,6 +16,16 @@ Optional:
 
 - `PORT` default: `8080`
 - `DATABASE_URL` default: `./data/afya.db`
+
+## Setup
+
+1. Create and fill in a `.env` file with the required variables.
+2. Run the database migrations.
+3. Start the server from the project root.
+
+```bash
+go run ./cmd/server
+```
 
 ## Run Migrations
 

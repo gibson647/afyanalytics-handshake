@@ -13,7 +13,7 @@ Small Go service for completing the Afyanalytics external platform handshake flo
 Optional:
 
 - `PORT` default: `8080`
-- `DB_PATH` default: `./data/afya.db`
+- `DATABASE_URL` default: `./data/afya.db`
 
 ## Run Migrations
 
@@ -37,7 +37,7 @@ Example response includes:
 
 ### `POST /handshake/complete`
 
-Completes a stored handshake using the token you previously retrieved.
+Completes a stored handshake using the token you previously retrieved. If that handshake token is already expired, the service initiates a replacement handshake internally and completes using the fresh token.
 
 Request body:
 
@@ -56,10 +56,10 @@ Returns a safe summary of the latest handshake record without exposing stored to
 1. Call `/handshake/initiate`.
 2. Store the returned `handshake_token`.
 3. Call `/handshake/complete` with that token before it expires.
-4. If the handshake token is expired, initiate a new handshake and try again.
+4. If the supplied handshake token is expired, the service marks it as expired, initiates a new handshake internally, and completes the flow with the replacement token.
 
 ## Token Handling
 
 - Handshake tokens are stored in plain text so the service can look them up for completion.
-- Access tokens and refresh tokens are bcrypt-hashed before being saved.
-- Logs include expiry and success/failure information, but do not include token values.
+- Access tokens and refresh tokens are stored as returned by the upstream service.
+- Logs include the handshake token, expiry, and success/failure information.

@@ -13,7 +13,6 @@ import (
 	"github.com/mambo-dev/afya-handshake/internal/config"
 	"github.com/mambo-dev/afya-handshake/internal/handshake"
 	"github.com/mambo-dev/afya-handshake/internal/store"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type Handler struct {
@@ -54,12 +53,7 @@ func (h *Handler) InitiateHandshake(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	resp, err := h.client.InitiateHandshake(ctx, handshake.InitiateHandshakeRequest{
-		PlatformName:   h.cfg.PlatformName,
-		PlatformKey:    h.cfg.PlatformKey,
-		PlatformSecret: h.cfg.PlatformSecret,
-		CallbackURL:    h.cfg.CallbackURL,
-	})
+	resp, err := h.initiateAndStoreHandshake(ctx)
 	if err != nil {
 		status := http.StatusBadGateway
 		if isHandshakeRequestError(err) {
@@ -74,22 +68,11 @@ func (h *Handler) InitiateHandshake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = h.store.Queries.CreateHandshakeSession(ctx, database.CreateHandshakeSessionParams{
-		HandshakeToken: resp.Data.HandshakeToken,
-		PlatformKey:    h.cfg.PlatformKey,
-		ExpiresAt:      resp.Data.ExpiresAt,
-		Status:         "initiated",
-	})
-	if err != nil {
-		log.Printf("handshake initiate failed while storing session: error=%v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"ok":    false,
-			"error": err.Error(),
-		})
-		return
-	}
-
-	log.Printf("handshake initiated successfully: expires_at=%s", resp.Data.ExpiresAt)
+	log.Printf(
+		"handshake initiated successfully: handshake_token=%s expires_at=%s",
+		resp.Data.HandshakeToken,
+		resp.Data.ExpiresAt,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"message": resp.Message,
@@ -121,7 +104,7 @@ func (h *Handler) CompleteHandshake(w http.ResponseWriter, r *http.Request) {
 	session, err := h.store.Queries.GetHandshakeSessionByToken(ctx, input.HandshakeToken)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			log.Printf("handshake completion failed: error=unknown handshake token")
+			log.Printf("handshake completion failed: handshake_token=%s error=unknown handshake token", input.HandshakeToken)
 			writeJSON(w, http.StatusNotFound, map[string]any{
 				"ok":    false,
 				"error": "handshake session not found",
@@ -129,7 +112,7 @@ func (h *Handler) CompleteHandshake(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		log.Printf("handshake completion failed while loading session: error=%v", err)
+		log.Printf("handshake completion failed while loading session: handshake_token=%s error=%v", input.HandshakeToken, err)
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"ok":    false,
 			"error": "failed to load handshake session",
@@ -139,7 +122,7 @@ func (h *Handler) CompleteHandshake(w http.ResponseWriter, r *http.Request) {
 
 	expiresAt, err := time.Parse(time.RFC3339, session.ExpiresAt)
 	if err != nil {
-		log.Printf("handshake completion failed: error=invalid stored expiry time")
+		log.Printf("handshake completion failed: handshake_token=%s error=invalid stored expiry time", session.HandshakeToken)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"ok":    false,
 			"error": "invalid stored expiry time",
@@ -153,12 +136,42 @@ func (h *Handler) CompleteHandshake(w http.ResponseWriter, r *http.Request) {
 			HandshakeToken: session.HandshakeToken,
 		})
 
-		log.Printf("handshake completion failed: status=expired expires_at=%s", session.ExpiresAt)
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"ok":    false,
-			"error": "handshake token expired; initiate a new handshake",
-		})
-		return
+		log.Printf(
+			"handshake token expired, initiating replacement: handshake_token=%s expires_at=%s",
+			session.HandshakeToken,
+			session.ExpiresAt,
+		)
+
+		resp, err := h.initiateAndStoreHandshake(ctx)
+		if err != nil {
+			status := http.StatusBadGateway
+			if isHandshakeRequestError(err) {
+				status = http.StatusBadRequest
+			}
+
+			log.Printf("replacement handshake initiation failed: expired_handshake_token=%s error=%v", session.HandshakeToken, err)
+			writeJSON(w, status, map[string]any{
+				"ok":    false,
+				"error": err.Error(),
+			})
+			return
+		}
+
+		log.Printf(
+			"replacement handshake initiated: handshake_token=%s expires_at=%s",
+			resp.Data.HandshakeToken,
+			resp.Data.ExpiresAt,
+		)
+
+		session, err = h.store.Queries.GetHandshakeSessionByToken(ctx, resp.Data.HandshakeToken)
+		if err != nil {
+			log.Printf("replacement handshake lookup failed: handshake_token=%s error=%v", resp.Data.HandshakeToken, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"ok":    false,
+				"error": "failed to load replacement handshake session",
+			})
+			return
+		}
 	}
 
 	resp, err := h.client.CompleteHandshake(ctx, handshake.CompleteHandshakeRequest{
@@ -171,7 +184,7 @@ func (h *Handler) CompleteHandshake(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusBadRequest
 		}
 
-		log.Printf("handshake completion failed: error=%v", err)
+		log.Printf("handshake completion failed: handshake_token=%s error=%v", session.HandshakeToken, err)
 		writeJSON(w, status, map[string]any{
 			"ok":    false,
 			"error": err.Error(),
@@ -179,35 +192,15 @@ func (h *Handler) CompleteHandshake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accessTokenHash, err := hashValue(resp.Data.AccessToken)
-	if err != nil {
-		log.Printf("handshake completion failed while hashing access token: error=%v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"ok":    false,
-			"error": "failed to store access token",
-		})
-		return
-	}
-
-	refreshTokenHash, err := hashValue(resp.Data.RefreshToken)
-	if err != nil {
-		log.Printf("handshake completion failed while hashing refresh token: error=%v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"ok":    false,
-			"error": "failed to store refresh token",
-		})
-		return
-	}
-
 	err = h.store.Queries.CompleteHandshakeSession(ctx, database.CompleteHandshakeSessionParams{
 		Status:         "completed",
-		AccessToken:    sql.NullString{String: accessTokenHash, Valid: accessTokenHash != ""},
-		RefreshToken:   sql.NullString{String: refreshTokenHash, Valid: refreshTokenHash != ""},
+		AccessToken:    sql.NullString{String: resp.Data.AccessToken, Valid: resp.Data.AccessToken != ""},
+		RefreshToken:   sql.NullString{String: resp.Data.RefreshToken, Valid: resp.Data.RefreshToken != ""},
 		AuthExpiresAt:  sql.NullString{String: resp.Data.ExpiresAt, Valid: resp.Data.ExpiresAt != ""},
 		HandshakeToken: session.HandshakeToken,
 	})
 	if err != nil {
-		log.Printf("handshake completion failed while storing session: error=%v", err)
+		log.Printf("handshake completion failed while storing session: handshake_token=%s error=%v", session.HandshakeToken, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"ok":    false,
 			"error": err.Error(),
@@ -215,7 +208,11 @@ func (h *Handler) CompleteHandshake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("handshake completed successfully: auth_expires_at=%s", resp.Data.ExpiresAt)
+	log.Printf(
+		"handshake completed successfully: handshake_token=%s auth_expires_at=%s",
+		session.HandshakeToken,
+		resp.Data.ExpiresAt,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"message": resp.Message,
@@ -234,7 +231,7 @@ func (h *Handler) GetLatestHandshake(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":   true,
+		"ok": true,
 		"data": latestHandshakeResponse{
 			ID:            session.ID,
 			PlatformKey:   session.PlatformKey,
@@ -245,19 +242,6 @@ func (h *Handler) GetLatestHandshake(w http.ResponseWriter, r *http.Request) {
 			UpdatedAt:     session.UpdatedAt,
 		},
 	})
-}
-
-func hashValue(value string) (string, error) {
-	if value == "" {
-		return "", nil
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(value), bcrypt.DefaultCost)
-	if err != nil {
-		return "", err
-	}
-
-	return string(hash), nil
 }
 
 func nullStringValue(v sql.NullString) string {
@@ -271,6 +255,30 @@ func nullStringValue(v sql.NullString) string {
 func isHandshakeRequestError(err error) bool {
 	var requestErr *handshake.RequestError
 	return errors.As(err, &requestErr)
+}
+
+func (h *Handler) initiateAndStoreHandshake(ctx context.Context) (*handshake.InitiateHandshakeResponse, error) {
+	resp, err := h.client.InitiateHandshake(ctx, handshake.InitiateHandshakeRequest{
+		PlatformName:   h.cfg.PlatformName,
+		PlatformKey:    h.cfg.PlatformKey,
+		PlatformSecret: h.cfg.PlatformSecret,
+		CallbackURL:    h.cfg.CallbackURL,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	err = h.store.Queries.CreateHandshakeSession(ctx, database.CreateHandshakeSessionParams{
+		HandshakeToken: resp.Data.HandshakeToken,
+		PlatformKey:    h.cfg.PlatformKey,
+		ExpiresAt:      resp.Data.ExpiresAt,
+		Status:         "initiated",
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return resp, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -22,7 +22,7 @@ func Load() Config {
 
 	cfg := Config{
 		Port:           getEnv("PORT", "8080", false),
-		DBPath:         getEnv("DB_PATH", "./data/afya.db", false),
+		DBPath:         getEnv("DATABASE_URL", "./data/afya.db", false),
 		AfyaBaseURL:    getEnv("AFYA_BASE_URL", "", true),
 		PlatformName:   getEnv("PLATFORM_NAME", "", true),
 		PlatformKey:    getEnv("PLATFORM_KEY", "", true),
